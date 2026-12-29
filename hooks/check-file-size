@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# PreToolUse hook for Antigravity `read_file`.
+# Blocks full-file reads on text files exceeding SHUNT_MIN_LINES (default: 350)
+# and redirects the agent to either:
+#   1. Delegate via the `bulk-reader` skill (research subagent on flash_lite/flash), or
+#   2. Re-read surgically with StartLine/EndLine.
+
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=lib/metrics.sh
+. "$SCRIPT_DIR/lib/metrics.sh"
+
+MIN_LINES="${SHUNT_MIN_LINES:-350}"
+case "$MIN_LINES" in
+  ''|*[!0-9]*) MIN_LINES=350 ;;
+esac
+
+allow() {
+  printf '{"decision":"allow"}\n'
+  exit 0
+}
+
+deny() {
+  local reason="$1"
+  jq -nc --arg reason "$reason" '{decision: "deny", reason: $reason}'
+  exit 0
+}
+
+input="$(cat)"
+[ -z "$input" ] && allow
+
+# Extract fields from Antigravity PreToolUse protojson payload
+file_path="$(printf '%s' "$input" | jq -r '.toolCall.args.Path // empty' 2>/dev/null || true)"
+start_line="$(printf '%s' "$input" | jq -r '.toolCall.args.StartLine // empty' 2>/dev/null || true)"
+end_line="$(printf '%s' "$input" | jq -r '.toolCall.args.EndLine // empty' 2>/dev/null || true)"
+byte_offset="$(printf '%s' "$input" | jq -r '.toolCall.args.ByteOffset // empty' 2>/dev/null || true)"
+cwd="$(printf '%s' "$input" | jq -r '.cwd // empty' 2>/dev/null || true)"
+conversation_id="$(printf '%s' "$input" | jq -r '.conversationId // empty' 2>/dev/null || true)"
+model_name="$(printf '%s' "$input" | jq -r '.modelName // empty' 2>/dev/null || true)"
+
+# Allow media/binary option reads (line counts don't apply)
+has_media_opts="$(printf '%s' "$input" | jq -r '
+  (.toolCall.args.DocumentOptions // .toolCall.args.ImageOptions //
+   .toolCall.args.SpreadsheetOptions // .toolCall.args.AudioOptions //
+   .toolCall.args.VideoOptions) != null
+' 2>/dev/null || printf 'false')"
+if [ "$has_media_opts" = "true" ]; then
+  allow
+fi
+
+[ -z "$file_path" ] && allow
+
+# Resolve relative paths against the agent's cwd (hook runs in plugin root)
+case "$file_path" in
+  /*) resolved_path="$file_path" ;;
+  *)
+    if [ -n "$cwd" ]; then
+      resolved_path="${cwd%/}/$file_path"
+    else
+      resolved_path="$file_path"
+    fi
+    ;;
+esac
+
+# Skip common binary/media extensions
+lower_path="$(printf '%s' "$resolved_path" | tr '[:upper:]' '[:lower:]')"
+case "$lower_path" in
+  *.png|*.jpg|*.jpeg|*.webp|*.gif|*.heic|*.heif|*.pdf|*.docx|*.doc|*.pptx|*.ppt|*.xlsx|*.xls|*.ods|*.mp3|*.wav|*.m4a|*.mp4|*.webm|*.zip|*.tar|*.gz)
+    allow
+    ;;
+esac
+
+# Allow if file does not exist or is unreadable (let read_file return the real error)
+if [ ! -f "$resolved_path" ] || [ ! -r "$resolved_path" ]; then
+  allow
+fi
+
+lines="$(wc -l < "$resolved_path" 2>/dev/null | tr -d ' ' || printf '0')"
+
+# Allow targeted reads (StartLine, EndLine, or ByteOffset set); log if file is large
+if [ -n "$start_line" ] || [ -n "$end_line" ] || [ -n "$byte_offset" ]; then
+  if [ "$lines" -gt "$MIN_LINES" ]; then
+    s="${start_line:-1}"
+    e="${end_line:-$lines}"
+    case "$s" in ''|*[!0-9]*) s=1 ;; esac
+    case "$e" in ''|*[!0-9]*) e="$lines" ;; esac
+    if [ "$e" -lt "$s" ]; then e="$s"; fi
+    slice_lines=$((e - s + 1))
+    slice_bytes="$(sed -n "${s},${e}p" "$resolved_path" 2>/dev/null | wc -c | tr -d ' ' || printf '0')"
+    slice_tokens=$((slice_bytes / 4))
+    shunt_log_metric "targeted_read" "read_file" "" "$resolved_path" \
+      "$slice_lines" "$slice_bytes" "$slice_tokens" "$MIN_LINES" \
+      "$conversation_id" "$cwd" "$model_name"
+  fi
+  allow
+fi
+
+if [ "$lines" -le "$MIN_LINES" ]; then
+  allow
+fi
+
+bytes="$(wc -c < "$resolved_path" 2>/dev/null | tr -d ' ' || printf '0')"
+est_tokens=$((bytes / 4))
+
+shunt_log_metric "deny" "read_file" "" "$resolved_path" \
+  "$lines" "$bytes" "$est_tokens" "$MIN_LINES" \
+  "$conversation_id" "$cwd" "$model_name"
+
+deny "File has ${lines} lines (~${est_tokens} tokens; threshold: ${MIN_LINES} lines). To keep the main context clean, either: (1) use the bulk-reader skill to delegate reading/analysis to a research subagent (Model: flash_lite or flash), or (2) re-run read_file with StartLine and EndLine for just the section you need."

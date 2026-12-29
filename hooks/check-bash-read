@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+# PreToolUse hook for Antigravity `run_command`.
+# Catches shell commands that dump large files straight into context
+# (cat/less/more/nl/bat, or head/tail with a line count > SHUNT_MIN_LINES)
+# without piping or redirecting.
+
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=lib/metrics.sh
+. "$SCRIPT_DIR/lib/metrics.sh"
+
+MIN_LINES="${SHUNT_MIN_LINES:-350}"
+case "$MIN_LINES" in
+  ''|*[!0-9]*) MIN_LINES=350 ;;
+esac
+
+allow() {
+  printf '{"decision":"allow"}\n'
+  exit 0
+}
+
+deny() {
+  local reason="$1"
+  jq -nc --arg reason "$reason" '{decision: "deny", reason: $reason}'
+  exit 0
+}
+
+input="$(cat)"
+[ -z "$input" ] && allow
+
+command_line="$(printf '%s' "$input" | jq -r '.toolCall.args.CommandLine // empty' 2>/dev/null || true)"
+cwd="$(printf '%s' "$input" | jq -r '.cwd // empty' 2>/dev/null || true)"
+conversation_id="$(printf '%s' "$input" | jq -r '.conversationId // empty' 2>/dev/null || true)"
+model_name="$(printf '%s' "$input" | jq -r '.modelName // empty' 2>/dev/null || true)"
+
+[ -z "$command_line" ] && allow
+
+# Trim leading whitespace
+trimmed="$(printf '%s' "$command_line" | sed -E 's/^[[:space:]]+//')"
+
+# Skip piped commands (e.g. `cat file | grep foo`) — targeted reads
+case "$trimmed" in
+  *'|'*) allow ;;
+esac
+
+# Skip output redirections (e.g. `cat a > b`) — not reading into context
+case "$trimmed" in
+  *'>'*) allow ;;
+esac
+
+# Match only top-level file-dump commands
+cmd_name=""
+rest=""
+if printf '%s\n' "$trimmed" | grep -qE '^(cat|head|tail|less|more|nl|bat)[[:space:]]+'; then
+  cmd_name="$(printf '%s\n' "$trimmed" | sed -E 's/^([a-z]+)[[:space:]]+.*/\1/')"
+  rest="$(printf '%s\n' "$trimmed" | sed -E 's/^[a-z]+[[:space:]]+//')"
+else
+  allow
+fi
+
+# Parse flags & first file path
+file_path=""
+requested_lines=""
+from_start_offset=0
+expect_n_value=0
+
+for raw_arg in $rest; do
+  arg="$(printf '%s' "$raw_arg" | tr -d "\"'")"
+
+  case "$arg" in
+    '&&'|';'|'||') break ;;
+  esac
+
+  if [ "$expect_n_value" -eq 1 ]; then
+    expect_n_value=0
+    case "$arg" in
+      +*) from_start_offset=1 ;;
+      *[!0-9]*|'') ;;
+      *) requested_lines="$arg" ;;
+    esac
+    continue
+  fi
+
+  case "$arg" in
+    -n|--lines)
+      if [ "$cmd_name" = "head" ] || [ "$cmd_name" = "tail" ]; then
+        expect_n_value=1
+      fi
+      continue
+      ;;
+    --lines=*)
+      val="${arg#--lines=}"
+      case "$val" in
+        +*) from_start_offset=1 ;;
+        *[!0-9]*|'') ;;
+        *) requested_lines="$val" ;;
+      esac
+      continue
+      ;;
+    -n*)
+      val="${arg#-n}"
+      case "$val" in
+        +*) from_start_offset=1 ;;
+        *[!0-9]*|'') ;;
+        *) requested_lines="$val" ;;
+      esac
+      continue
+      ;;
+    -+[0-9]*)
+      from_start_offset=1
+      continue
+      ;;
+    -[0-9]*)
+      requested_lines="${arg#-}"
+      continue
+      ;;
+    -*)
+      continue
+      ;;
+    *)
+      file_path="$arg"
+      break
+      ;;
+  esac
+done
+
+[ -z "$file_path" ] && allow
+
+# For head/tail, allow bounded targeted reads (default is 10 lines)
+if [ "$cmd_name" = "head" ] || [ "$cmd_name" = "tail" ]; then
+  if [ "$from_start_offset" -eq 0 ]; then
+    if [ -z "$requested_lines" ] || [ "$requested_lines" -le "$MIN_LINES" ]; then
+      allow
+    fi
+  fi
+fi
+
+# Resolve relative paths against agent's cwd
+case "$file_path" in
+  /*) resolved_path="$file_path" ;;
+  '~'/*) resolved_path="${HOME}/${file_path#\~/}" ;;
+  *)
+    if [ -n "$cwd" ]; then
+      resolved_path="${cwd%/}/$file_path"
+    else
+      resolved_path="$file_path"
+    fi
+    ;;
+esac
+
+if [ ! -f "$resolved_path" ] || [ ! -r "$resolved_path" ]; then
+  allow
+fi
+
+lines="$(wc -l < "$resolved_path" 2>/dev/null | tr -d ' ' || printf '0')"
+if [ "$lines" -le "$MIN_LINES" ]; then
+  allow
+fi
+
+bytes="$(wc -c < "$resolved_path" 2>/dev/null | tr -d ' ' || printf '0')"
+est_tokens=$((bytes / 4))
+
+shunt_log_metric "deny" "run_command" "$cmd_name" "$resolved_path" \
+  "$lines" "$bytes" "$est_tokens" "$MIN_LINES" \
+  "$conversation_id" "$cwd" "$model_name"
+
+deny "Command '${cmd_name}' targets a ${lines}-line file (~${est_tokens} tokens; threshold: ${MIN_LINES} lines). To avoid flooding the main context, either: (1) use the bulk-reader skill (research subagent on flash_lite/flash), (2) pipe/filter the output (e.g. grep/rg), or (3) use read_file with StartLine and EndLine."

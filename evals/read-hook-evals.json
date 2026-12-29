@@ -1,0 +1,116 @@
+[
+  {
+    "name": "small file full read is allowed",
+    "expected": "allow",
+    "input": {
+      "toolCall": {
+        "name": "read_file",
+        "args": { "Path": "{{FIXTURES}}/small-file.txt" }
+      },
+      "cwd": "{{FIXTURES}}"
+    }
+  },
+  {
+    "name": "large file full read (absolute path) is denied",
+    "expected": "deny",
+    "input": {
+      "toolCall": {
+        "name": "read_file",
+        "args": { "Path": "{{FIXTURES}}/large-file.txt" }
+      },
+      "cwd": "{{FIXTURES}}"
+    }
+  },
+  {
+    "name": "large file full read (relative path via cwd) is denied",
+    "expected": "deny",
+    "input": {
+      "toolCall": {
+        "name": "read_file",
+        "args": { "Path": "large-file.txt" }
+      },
+      "cwd": "{{FIXTURES}}"
+    }
+  },
+  {
+    "name": "large file targeted read with StartLine and EndLine is allowed",
+    "expected": "allow",
+    "input": {
+      "toolCall": {
+        "name": "read_file",
+        "args": { "Path": "{{FIXTURES}}/large-file.txt", "StartLine": 1, "EndLine": 100 }
+      },
+      "cwd": "{{FIXTURES}}"
+    }
+  },
+  {
+    "name": "large file targeted read with StartLine only is allowed",
+    "expected": "allow",
+    "input": {
+      "toolCall": {
+        "name": "read_file",
+        "args": { "Path": "{{FIXTURES}}/large-file.txt", "StartLine": 200 }
+      },
+      "cwd": "{{FIXTURES}}"
+    }
+  },
+  {
+    "name": "large file targeted read with EndLine only is allowed",
+    "expected": "allow",
+    "input": {
+      "toolCall": {
+        "name": "read_file",
+        "args": { "Path": "{{FIXTURES}}/large-file.txt", "EndLine": 80 }
+      },
+      "cwd": "{{FIXTURES}}"
+    }
+  },
+  {
+    "name": "large file read with ByteOffset is allowed",
+    "expected": "allow",
+    "input": {
+      "toolCall": {
+        "name": "read_file",
+        "args": { "Path": "{{FIXTURES}}/large-file.txt", "ByteOffset": 4096 }
+      },
+      "cwd": "{{FIXTURES}}"
+    }
+  },
+  {
+    "name": "nonexistent file is allowed so read_file reports real error",
+    "expected": "allow",
+    "input": {
+      "toolCall": {
+        "name": "read_file",
+        "args": { "Path": "{{FIXTURES}}/does-not-exist.ts" }
+      },
+      "cwd": "{{FIXTURES}}"
+    }
+  },
+  {
+    "name": "media DocumentOptions read is allowed",
+    "expected": "allow",
+    "input": {
+      "toolCall": {
+        "name": "read_file",
+        "args": {
+          "Path": "{{FIXTURES}}/large-file.txt",
+          "DocumentOptions": { "StartPage": 1, "EndPage": 5 }
+        }
+      },
+      "cwd": "{{FIXTURES}}"
+    }
+  },
+  {
+    "name": "custom SHUNT_MIN_LINES=10 denies 20-line small file",
+    "expected": "deny",
+    "env": { "SHUNT_MIN_LINES": "10" },
+    "input": {
+      "toolCall": {
+        "name": "read_file",
+        "args": { "Path": "{{FIXTURES}}/small-file.txt" }
+      },
+      "cwd": "{{FIXTURES}}"
+    }
+  }
+]

@@ -1,0 +1,156 @@
+[
+  {
+    "name": "cat on small file is allowed",
+    "expected": "allow",
+    "input": {
+      "toolCall": {
+        "name": "run_command",
+        "args": { "CommandLine": "cat {{FIXTURES}}/small-file.txt" }
+      },
+      "cwd": "{{FIXTURES}}"
+    }
+  },
+  {
+    "name": "cat on large file (absolute path) is denied",
+    "expected": "deny",
+    "input": {
+      "toolCall": {
+        "name": "run_command",
+        "args": { "CommandLine": "cat {{FIXTURES}}/large-file.txt" }
+      },
+      "cwd": "{{FIXTURES}}"
+    }
+  },
+  {
+    "name": "cat on large file (relative path via cwd) is denied",
+    "expected": "deny",
+    "input": {
+      "toolCall": {
+        "name": "run_command",
+        "args": { "CommandLine": "cat large-file.txt" }
+      },
+      "cwd": "{{FIXTURES}}"
+    }
+  },
+  {
+    "name": "cat -n on large file is denied",
+    "expected": "deny",
+    "input": {
+      "toolCall": {
+        "name": "run_command",
+        "args": { "CommandLine": "cat -n large-file.txt" }
+      },
+      "cwd": "{{FIXTURES}}"
+    }
+  },
+  {
+    "name": "piped cat (cat | grep) is allowed",
+    "expected": "allow",
+    "input": {
+      "toolCall": {
+        "name": "run_command",
+        "args": { "CommandLine": "cat large-file.txt | grep line-42" }
+      },
+      "cwd": "{{FIXTURES}}"
+    }
+  },
+  {
+    "name": "redirected cat (cat > out) is allowed",
+    "expected": "allow",
+    "input": {
+      "toolCall": {
+        "name": "run_command",
+        "args": { "CommandLine": "cat large-file.txt > /tmp/copy.txt" }
+      },
+      "cwd": "{{FIXTURES}}"
+    }
+  },
+  {
+    "name": "head default (10 lines) on large file is allowed",
+    "expected": "allow",
+    "input": {
+      "toolCall": {
+        "name": "run_command",
+        "args": { "CommandLine": "head large-file.txt" }
+      },
+      "cwd": "{{FIXTURES}}"
+    }
+  },
+  {
+    "name": "head -n 50 on large file is allowed",
+    "expected": "allow",
+    "input": {
+      "toolCall": {
+        "name": "run_command",
+        "args": { "CommandLine": "head -n 50 large-file.txt" }
+      },
+      "cwd": "{{FIXTURES}}"
+    }
+  },
+  {
+    "name": "head -n 500 on large file is denied",
+    "expected": "deny",
+    "input": {
+      "toolCall": {
+        "name": "run_command",
+        "args": { "CommandLine": "head -n 500 large-file.txt" }
+      },
+      "cwd": "{{FIXTURES}}"
+    }
+  },
+  {
+    "name": "tail -n 20 on large file is allowed",
+    "expected": "allow",
+    "input": {
+      "toolCall": {
+        "name": "run_command",
+        "args": { "CommandLine": "tail -n 20 large-file.txt" }
+      },
+      "cwd": "{{FIXTURES}}"
+    }
+  },
+  {
+    "name": "tail -n +1 on large file is denied",
+    "expected": "deny",
+    "input": {
+      "toolCall": {
+        "name": "run_command",
+        "args": { "CommandLine": "tail -n +1 large-file.txt" }
+      },
+      "cwd": "{{FIXTURES}}"
+    }
+  },
+  {
+    "name": "less on large file is denied",
+    "expected": "deny",
+    "input": {
+      "toolCall": {
+        "name": "run_command",
+        "args": { "CommandLine": "less large-file.txt" }
+      },
+      "cwd": "{{FIXTURES}}"
+    }
+  },
+  {
+    "name": "non-read command (git status) is allowed",
+    "expected": "allow",
+    "input": {
+      "toolCall": {
+        "name": "run_command",
+        "args": { "CommandLine": "git status" }
+      },
+      "cwd": "{{FIXTURES}}"
+    }
+  },
+  {
+    "name": "cat on nonexistent file is allowed",
+    "expected": "allow",
+    "input": {
+      "toolCall": {
+        "name": "run_command",
+        "args": { "CommandLine": "cat does-not-exist.txt" }
+      },
+      "cwd": "{{FIXTURES}}"
+    }
+  }
+]

@@ -1,0 +1,6 @@
+{
+  "name": "shunt-agy",
+  "version": "0.1.0",
+  "description": "Blocks full reads on large files and redirects bulk reads and boilerplate generation to lightweight Antigravity subagents.",
+  "author": "Willian Gois"
+}

@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""CLI summary for shunt-agy token savings metrics (metrics.jsonl)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+
+def default_metrics_path() -> Path:
+    env_file = os.environ.get("SHUNT_METRICS_FILE")
+    if env_file:
+        return Path(env_file).expanduser()
+    plugin_data = os.environ.get("PLUGIN_DATA")
+    if plugin_data:
+        return Path(plugin_data).expanduser() / "metrics.jsonl"
+    xdg = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return Path(xdg) / "shunt-agy" / "metrics.jsonl"
+
+
+def parse_ts(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def fmt_tokens(n: int) -> str:
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.2f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}k"
+    return str(n)
+
+
+def load_events(
+    path: Path, days: int | None, project_filter: str | None
+) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+
+    cutoff: datetime | None = None
+    if days is not None:
+        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+
+    events: list[dict[str, Any]] = []
+    with path.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+
+            if cutoff is not None:
+                ts = parse_ts(rec.get("ts"))
+                if ts is None or ts < cutoff:
+                    continue
+
+            if project_filter:
+                cwd = str(rec.get("cwd") or "")
+                if project_filter not in cwd:
+                    continue
+
+            events.append(rec)
+    return events
+
+
+def aggregate(events: list[dict[str, Any]], top_n: int) -> dict[str, Any]:
+    deny_events = [e for e in events if e.get("event") == "deny"]
+    targeted_events = [e for e in events if e.get("event") == "targeted_read"]
+
+    by_tool: dict[str, int] = defaultdict(int)
+    raw_tokens_blocked = 0
+
+    # Deduplicate by (conversationKey, path) so retries don't double-count
+    dedup_pairs: dict[tuple[str, str], dict[str, Any]] = {}
+    file_blocks: dict[str, int] = defaultdict(int)
+
+    for e in deny_events:
+        tool = str(e.get("tool") or "unknown")
+        by_tool[tool] += 1
+        tokens = int(e.get("estimatedTokens") or 0)
+        lines = int(e.get("lines") or 0)
+        fpath = str(e.get("path") or "")
+        cwd = str(e.get("cwd") or "")
+        conv_key = str(e.get("conversationId") or cwd or "unknown")
+
+        raw_tokens_blocked += tokens
+        file_blocks[fpath] += 1
+
+        pair = (conv_key, fpath)
+        prev = dedup_pairs.get(pair)
+        if prev is None or tokens > prev["tokens"]:
+            dedup_pairs[pair] = {
+                "path": fpath,
+                "cwd": cwd,
+                "tokens": tokens,
+                "lines": lines,
+            }
+
+    gross_tokens_blocked = sum(v["tokens"] for v in dedup_pairs.values())
+
+    # Sum targeted reads on files that were shunted in the same conversation
+    targeted_tokens_on_shunted = 0
+    targeted_events_on_shunted = 0
+    for e in targeted_events:
+        fpath = str(e.get("path") or "")
+        cwd = str(e.get("cwd") or "")
+        conv_key = str(e.get("conversationId") or cwd or "unknown")
+        if (conv_key, fpath) in dedup_pairs:
+            targeted_events_on_shunted += 1
+            targeted_tokens_on_shunted += int(e.get("estimatedTokens") or 0)
+
+    net_tokens_saved = max(0, gross_tokens_blocked - targeted_tokens_on_shunted)
+
+    # Top files & projects (based on deduplicated tokens)
+    file_totals: dict[str, dict[str, Any]] = {}
+    project_totals: dict[str, dict[str, Any]] = {}
+    for entry in dedup_pairs.values():
+        fp = entry["path"]
+        ft = file_totals.setdefault(
+            fp, {"path": fp, "tokens": 0, "lines": entry["lines"], "blocks": file_blocks[fp]}
+        )
+        ft["tokens"] += entry["tokens"]
+        ft["lines"] = max(ft["lines"], entry["lines"])
+
+        proj = entry["cwd"] or "(unknown)"
+        pt = project_totals.setdefault(proj, {"cwd": proj, "tokens": 0, "uniqueFiles": 0})
+        pt["tokens"] += entry["tokens"]
+        pt["uniqueFiles"] += 1
+
+    top_files = sorted(file_totals.values(), key=lambda x: x["tokens"], reverse=True)[:top_n]
+    top_projects = sorted(project_totals.values(), key=lambda x: x["tokens"], reverse=True)[:top_n]
+
+    return {
+        "totalInterventions": len(deny_events),
+        "uniqueShuntedFiles": len(dedup_pairs),
+        "byTool": {
+            "read_file": by_tool.get("read_file", 0),
+            "run_command": by_tool.get("run_command", 0),
+        },
+        "grossTokensBlocked": gross_tokens_blocked,
+        "rawTokensBlocked": raw_tokens_blocked,
+        "targetedReadEventsOnShunted": targeted_events_on_shunted,
+        "targetedReadTokensOnShunted": targeted_tokens_on_shunted,
+        "estimatedNetTokensSaved": net_tokens_saved,
+        "topFiles": top_files,
+        "topProjects": top_projects,
+    }
+
+
+def print_report(summary: dict[str, Any], metrics_path: Path, days: int | None) -> None:
+    window = f"last {days}d" if days is not None else "all-time"
+    print(f"shunt-agy metrics ({window})")
+    print(f"source: {metrics_path}")
+    print("-" * 56)
+
+    if summary["totalInterventions"] == 0:
+        print("No shunt interventions recorded yet.")
+        return
+
+    print(
+        f"Interventions:        {summary['totalInterventions']} "
+        f"(read_file: {summary['byTool']['read_file']}, "
+        f"run_command: {summary['byTool']['run_command']})"
+    )
+    print(f"Unique shunted reads: {summary['uniqueShuntedFiles']}")
+    print(
+        f"Gross tokens blocked: ~{fmt_tokens(summary['grossTokensBlocked'])} "
+        f"(dedup) / ~{fmt_tokens(summary['rawTokensBlocked'])} (raw)"
+    )
+    if summary["targetedReadEventsOnShunted"] > 0:
+        print(
+            f"Targeted follow-ups:  {summary['targetedReadEventsOnShunted']} "
+            f"(~{fmt_tokens(summary['targetedReadTokensOnShunted'])} tokens read)"
+        )
+    print(f"Est. net saved:       ~{fmt_tokens(summary['estimatedNetTokensSaved'])} tokens")
+
+    if summary["topProjects"]:
+        print("\nTop projects:")
+        for p in summary["topProjects"]:
+            print(
+                f"  ~{fmt_tokens(p['tokens']):>7}  "
+                f"({p['uniqueFiles']} reads)  {p['cwd']}"
+            )
+
+    if summary["topFiles"]:
+        print("\nTop shunted files:")
+        for f in summary["topFiles"]:
+            print(
+                f"  ~{fmt_tokens(f['tokens']):>7}  "
+                f"({f['lines']} lines, {f['blocks']}x)  {f['path']}"
+            )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Inspect token savings metrics collected by shunt-agy hooks."
+    )
+    parser.add_argument("--file", type=Path, default=None, help="Path to metrics.jsonl")
+    parser.add_argument("--days", type=int, default=None, help="Limit to last N days")
+    parser.add_argument("--project", type=str, default=None, help="Filter by cwd substring")
+    parser.add_argument("--top", type=int, default=5, help="Number of top files/projects (default: 5)")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Output structured JSON")
+    args = parser.parse_args()
+
+    metrics_path = args.file.expanduser() if args.file else default_metrics_path()
+    events = load_events(metrics_path, args.days, args.project)
+    summary = aggregate(events, args.top)
+
+    if args.as_json:
+        output = {
+            "source": str(metrics_path),
+            "days": args.days,
+            "projectFilter": args.project,
+            **summary,
+        }
+        print(json.dumps(output, indent=2))
+    else:
+        print_report(summary, metrics_path, args.days)
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
