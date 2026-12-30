@@ -20,8 +20,17 @@ def default_metrics_path() -> Path:
     plugin_data = os.environ.get("PLUGIN_DATA")
     if plugin_data:
         return Path(plugin_data).expanduser() / "metrics.jsonl"
+
     xdg = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
-    return Path(xdg) / "shunt-agy" / "metrics.jsonl"
+    candidates = [
+        Path.home() / ".gemini" / "antigravity-cli" / "plugin_data" / "shunt-agy" / "metrics.jsonl",
+        Path.home() / ".gemini" / "antigravity" / "plugin_data" / "shunt-agy" / "metrics.jsonl",
+        Path(xdg) / "shunt-agy" / "metrics.jsonl",
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return candidates[0]
 
 
 def parse_ts(raw: str | None) -> datetime | None:
